@@ -15,19 +15,32 @@ const mcpHandler = createMcpHandler(
   { basePath: "", maxDuration: 60, sessionIdGenerator: undefined },
 );
 
-function isAuthorized(request: Request): boolean {
+function extractToken(request: Request, url: URL): string | null {
+  const queryToken = url.searchParams.get("token")?.trim();
+  if (queryToken) {
+    return queryToken;
+  }
+
+  const authHeader = request.headers.get("authorization");
+  const match = authHeader?.match(/^Bearer\s+(.+)$/i);
+  if (match) {
+    return match[1].trim();
+  }
+
+  return null;
+}
+
+function isAuthorized(request: Request, url: URL): boolean {
   const expectedToken = process.env.MCP_AUTH_TOKEN?.trim();
   if (!expectedToken) {
     return true;
   }
 
-  const authHeader = request.headers.get("authorization");
-  const match = authHeader?.match(/^Bearer\s+(.+)$/i);
-  if (!match) {
+  const providedToken = extractToken(request, url);
+  if (!providedToken) {
     return false;
   }
 
-  const providedToken = match[1].trim();
   const expectedBuf = Buffer.from(expectedToken, "utf8");
   const providedBuf = Buffer.from(providedToken, "utf8");
 
@@ -38,28 +51,37 @@ function isAuthorized(request: Request): boolean {
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
-// Wrap to support both /mcp and /api/mcp (backward compat) and optional Bearer auth
+// Wrap to support both /mcp and /api/mcp (backward compat) and optional token auth (?token= or Bearer)
 const handler = async (request: Request) => {
-  if (!isAuthorized(request)) {
+  const url = new URL(request.url);
+
+  if (!isAuthorized(request, url)) {
     return new Response(
       JSON.stringify({
         jsonrpc: "2.0",
-        error: { code: -32001, message: "Unauthorized" },
+        error: { code: -32001, message: "Forbidden" },
         id: null,
       }),
       {
-        status: 401,
+        status: 403,
         headers: {
           "Content-Type": "application/json",
-          "WWW-Authenticate": "Bearer",
         },
       },
     );
   }
 
-  const url = new URL(request.url);
+  let needsRewrite = false;
   if (url.pathname.startsWith("/api/")) {
     url.pathname = url.pathname.replace("/api/", "/");
+    needsRewrite = true;
+  }
+  if (url.searchParams.has("token")) {
+    url.searchParams.delete("token");
+    needsRewrite = true;
+  }
+
+  if (needsRewrite) {
     return mcpHandler(new Request(url.toString(), request));
   }
   return mcpHandler(request);
